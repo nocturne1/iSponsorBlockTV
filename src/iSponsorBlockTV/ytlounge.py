@@ -249,11 +249,18 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
                 if data["reason"] == "disconnectedByUserScreenInitiated":  # Short playing?
                     self.shorts_disconnected = True
         elif event_type == "onAutoplayModeChanged":
-            create_task(self.set_auto_play_mode(self.auto_play))
+            reported = args[0].get("autoplayMode")
+            desired = "ENABLED" if self.auto_play else "DISABLED"
+            if reported in ("ENABLED", "DISABLED") and reported != desired:
+                create_task(self.set_auto_play_mode(self.auto_play))
 
         elif event_type == "onPlaybackSpeedChanged":
-            data = args[0]
-            self.playback_speed = float(data.get("playbackSpeed", "1"))
+            speed = float(args[0].get("playbackSpeed", "1"))
+            # pyytlounge requests nowPlaying on every speed report. Apple TV
+            # repeats the same speed in response, especially during startup.
+            if speed == self.playback_speed:
+                return
+            self.playback_speed = speed
 
         await super()._process_event(event_type, args)
 
