@@ -14,8 +14,6 @@ from uuid import uuid4
 
 from .constants import youtube_client_blacklist
 
-create_task = asyncio.create_task
-
 
 class PlaybackState:
     def __init__(self):
@@ -71,6 +69,12 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
             self.skip_ads = config.skip_ads
             self.auto_play = config.auto_play
         self._command_mutex = asyncio.Lock()
+        self.event_tasks = set()
+
+    def _start_event_task(self, coroutine):
+        task = asyncio.create_task(coroutine)
+        self.event_tasks.add(task)
+        task.add_done_callback(self.event_tasks.discard)
 
     async def _handle_playback_state_event(self, event: PlaybackStateEvent) -> None:
         self._playback_state.currentTime = event.current_time
@@ -126,22 +130,11 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         self.callback = callback
         self._state_callback = callback
 
-        # Stop existing watchdog if running
-        if self.subscribe_task_watchdog and not self.subscribe_task_watchdog.done():
-            self.watchdog_running = False
-            self.subscribe_task_watchdog.cancel()
-            try:
-                await self.subscribe_task_watchdog
-            except (asyncio.CancelledError, Exception):
-                pass
-
-        # Start new subscription
-        if self.subscribe_task and not self.subscribe_task.done():
-            self.subscribe_task.cancel()
-            try:
-                await self.subscribe_task
-            except (asyncio.CancelledError, Exception):
-                pass
+        # Consume old tasks' cancellations without swallowing cancellation of this caller.
+        for task in (self.subscribe_task_watchdog, self.subscribe_task):
+            if task and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
         self.last_event_time = asyncio.get_running_loop().time()
         self.subscribe_task = asyncio.create_task(self._subscribe_with_resume())
@@ -177,27 +170,27 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
             # print(data)
             # Unmute when the video starts playing
             if self.mute_ads and data["state"] == "1":
-                create_task(self.mute(False, override=True))
+                self._start_event_task(self.mute(False, override=True))
         elif event_type == "nowPlaying":
             data = args[0]
             # Unmute when the video starts playing
             if self.mute_ads and data.get("state", "0") == "1":
                 self.logger.info("Ad has ended, unmuting")
-                create_task(self.mute(False, override=True))
+                self._start_event_task(self.mute(False, override=True))
         elif event_type == "onAdStateChange":
             data = args[0]
             if data["adState"] == "0" and data["currentTime"] != "0":  # Ad is not playing
                 self.logger.info("Ad has ended, unmuting")
-                create_task(self.mute(False, override=True))
+                self._start_event_task(self.mute(False, override=True))
             elif (
                 self.skip_ads and data["isSkipEnabled"] == "true"
             ):  # YouTube uses strings for booleans
                 self.logger.info("Ad can be skipped, skipping")
-                create_task(self.skip_ad())
-                create_task(self.mute(False, override=True))
+                self._start_event_task(self.skip_ad())
+                self._start_event_task(self.mute(False, override=True))
             elif self.mute_ads:  # Seen multiple other adStates, assuming they are all ads
                 self.logger.info("Ad has started, muting")
-                create_task(self.mute(True, override=True))
+                self._start_event_task(self.mute(True, override=True))
         # Manages volume, useful since YouTube wants to know the volume
         # when unmuting (even if they already have it)
         elif event_type == "onVolumeChanged":
@@ -206,7 +199,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         elif event_type == "autoplayUpNext":
             if len(args) > 0 and (vid_id := args[0]["videoId"]):  # if video id is not empty
                 self.logger.info(f"Getting segments for next video: {vid_id}")
-                create_task(self.api_helper.get_segments(vid_id))
+                self._start_event_task(self.api_helper.get_segments(vid_id))
 
         # #Used to know if an ad is skippable or not
         elif event_type == "adPlaying":
@@ -214,17 +207,17 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
             # Gets segments for the next video (after the ad) before it starts playing
             if vid_id := data["contentVideoId"]:
                 self.logger.info(f"Getting segments for next video: {vid_id}")
-                create_task(self.api_helper.get_segments(vid_id))
+                self._start_event_task(self.api_helper.get_segments(vid_id))
 
             if (
                 self.skip_ads and data["isSkipEnabled"] == "true"
             ):  # YouTube uses strings for booleans
                 self.logger.info("Ad can be skipped, skipping")
-                create_task(self.skip_ad())
-                create_task(self.mute(False, override=True))
+                self._start_event_task(self.skip_ad())
+                self._start_event_task(self.mute(False, override=True))
             elif self.mute_ads:  # Seen multiple other adStates, assuming they are all ads
                 self.logger.info("Ad has started, muting")
-                create_task(self.mute(True, override=True))
+                self._start_event_task(self.mute(True, override=True))
 
         elif event_type == "loungeStatus":
             data = args[0]
@@ -242,7 +235,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
                 data = args[0]
                 video_id_saved = data.get("videoId", None)
                 self.shorts_disconnected = False
-                create_task(self.play_video(video_id_saved))
+                self._start_event_task(self.play_video(video_id_saved))
         elif event_type == "loungeScreenDisconnected":
             if args:  # Sometimes it's empty
                 data = args[0]
@@ -252,7 +245,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
             reported = args[0].get("autoplayMode")
             desired = "ENABLED" if self.auto_play else "DISABLED"
             if reported in ("ENABLED", "DISABLED") and reported != desired:
-                create_task(self.set_auto_play_mode(self.auto_play))
+                self._start_event_task(self.set_auto_play_mode(self.auto_play))
 
         elif event_type == "onPlaybackSpeedChanged":
             speed = float(args[0].get("playbackSpeed", "1"))

@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from signal import SIGINT, SIGTERM, signal
+from signal import SIGTERM
 from typing import Optional
 
 import aiohttp
@@ -18,12 +18,14 @@ END_BACK_PRESS_COUNT = 2
 END_SEGMENT_MARGIN_SECONDS = 2.0
 POSITION_REFRESH_THRESHOLD_SECONDS = 90
 POSITION_REFRESH_LEAD_SECONDS = 60
+DISCONNECT_TIMEOUT_SECONDS = 5
 
 
 class DeviceListener:
     def __init__(self, api_helper, config, device, debug: bool, web_session):
         self.task: Optional[asyncio.Task] = None
         self._end_return_task: Optional[asyncio.Task] = None
+        self._back_sent = False
         self._playlist_transition_event = asyncio.Event()
         self.api_helper = api_helper
         self.offset = device.offset
@@ -42,14 +44,20 @@ class DeviceListener:
             await asyncio.sleep(60 * 60 * 24)  # Refresh every 24 hours
             try:
                 await self.lounge_controller.refresh_auth()
-            except BaseException:
+            except Exception:
                 pass
 
     async def is_available(self):
         try:
             return await self.lounge_controller.is_available()
-        except BaseException:
+        except Exception:
             return False
+
+    async def _connect(self):
+        try:
+            await self.lounge_controller.connect()
+        except (Exception, SystemExit):  # connect_as_screen() calls sys.exit() on retry.
+            pass
 
     # Main subscription loop
     async def loop(self):
@@ -59,23 +67,17 @@ class DeviceListener:
                 try:
                     self.logger.debug("Refreshing auth")
                     await lounge_controller.refresh_auth()
-                except BaseException:
+                except Exception:
                     await asyncio.sleep(10)
             while not (await self.is_available()) and not self.cancelled:
                 self.logger.debug("Waiting for device to be available")
                 await asyncio.sleep(10)
-            try:
-                await lounge_controller.connect()
-            except BaseException:
-                pass
+            await self._connect()
             while not lounge_controller.connected() and not self.cancelled:
                 # Doesn't connect to the device if it's a kids profile (it's broken)
                 self.logger.debug("Waiting for device to be connected")
                 await asyncio.sleep(10)
-                try:
-                    await lounge_controller.connect()
-                except BaseException:
-                    pass
+                await self._connect()
             self.logger.info(
                 "Connected to device %s (%s)", lounge_controller.screen_name, self.name
             )
@@ -83,19 +85,27 @@ class DeviceListener:
                 self.logger.debug("Subscribing to lounge")
                 sub = await lounge_controller.subscribe_monitored(self)
                 await sub
-            except BaseException:
+            except asyncio.CancelledError:
+                # Watchdog cancellation ends only the subscription. Shutdown ends this loop.
+                if asyncio.current_task().cancelling():
+                    raise
+            except Exception:
                 pass
 
     # Method called on playback state change
     async def __call__(self, state):
         time_start = time.monotonic()
-        try:
+        if self.task:
             self.task.cancel()
-        except BaseException:
-            pass
         previous_video_id = self._current_video_id
         left_playback = not state.videoId and state.state.value == -1
         video_changed = bool(state.videoId and state.videoId != previous_video_id)
+        if left_playback or video_changed or (
+            state.state.value != 1
+            and state.duration - state.currentTime
+            > END_RETURN_LEAD_SECONDS * self.lounge_controller.playback_speed
+        ):
+            self._back_sent = False
         if left_playback:
             self.logger.debug("Detected transition from video playback to playlist")
             self._playlist_transition_event.set()
@@ -120,43 +130,13 @@ class DeviceListener:
 
     # Processes the playback state change
     async def process_playstatus(self, state, time_start):
+        if state.state.value == 1 and not self.lounge_controller.auto_play and state.videoId:
+            self._schedule_end_return(state, time_start)
         segments = []
         if state.videoId:
             segments = await self.api_helper.get_segments(state.videoId)
         if state.state.value == 1:  # Playing
             self.logger.info("Playing video %s with %d segments", state.videoId, len(segments))
-            if not self.lounge_controller.auto_play and state.videoId and state.duration > 0:
-                elapsed = time.monotonic() - time_start
-                time_remaining = (
-                    state.duration - state.currentTime
-                ) / self.lounge_controller.playback_speed
-                time_to_return = time_remaining - elapsed - END_RETURN_LEAD_SECONDS
-                expected_end = time.monotonic() + max(time_remaining - elapsed, 0)
-                if time_to_return > 0:
-                    if self._end_return_task and not self._end_return_task.done():
-                        self.logger.debug("Rescheduling pre-end return for %s", state.videoId)
-                        self._end_return_task.cancel()
-                    self.logger.info(
-                        "Scheduling current-video pre-end return for %s in %.1fs "
-                        "(%.1fs before %.1fs)",
-                        state.videoId,
-                        time_to_return,
-                        END_RETURN_LEAD_SECONDS,
-                        state.duration,
-                    )
-                    self._end_return_task = asyncio.create_task(
-                        self._return_to_playlist_before_end(
-                            state.videoId,
-                            time_to_return,
-                            expected_end,
-                        )
-                    )
-                else:
-                    self.logger.info(
-                        "Not scheduling pre-end return for %s; only %.1fs remaining",
-                        state.videoId,
-                        time_remaining,
-                    )
             if segments:  # If there are segments
                 await self.time_to_segment(
                     segments,
@@ -164,6 +144,30 @@ class DeviceListener:
                     state.duration,
                     time_start,
                 )
+
+    def _schedule_end_return(self, state, time_start):
+        if state.duration <= 0 or self._back_sent:
+            return
+        if self._end_return_task and not self._end_return_task.done():
+            self._end_return_task.cancel()
+        speed = self.lounge_controller.playback_speed
+        if speed <= 0:
+            return
+        expected_end = time_start + (state.duration - state.currentTime) / speed
+        remaining = expected_end - time.monotonic()
+        if remaining <= 0:
+            return
+        # A seek or a late position update may already be inside the two-second window.
+        delay = max(remaining - END_RETURN_LEAD_SECONDS, 0)
+        self.logger.info(
+            "Scheduling current-video pre-end return for %s in %.1fs (%.1fs remaining)",
+            state.videoId,
+            delay,
+            remaining,
+        )
+        self._end_return_task = asyncio.create_task(
+            self._return_to_playlist_before_end(state.videoId, delay, expected_end)
+        )
 
     async def _return_to_playlist_before_end(self, video_id, delay, expected_end):
         if delay > POSITION_REFRESH_THRESHOLD_SECONDS:
@@ -185,7 +189,7 @@ class DeviceListener:
             remaining = expected_end - time.monotonic() - END_RETURN_LEAD_SECONDS
             if remaining > 0:
                 await asyncio.sleep(remaining)
-        else:
+        elif delay > 0:
             await asyncio.sleep(delay)
 
         if video_id != self._current_video_id:
@@ -244,6 +248,8 @@ class DeviceListener:
                     END_BACK_PRESS_COUNT,
                     video_id,
                 )
+                # Repeated playing reports must not start another Back sequence.
+                self._back_sent = True
                 await self.lounge_controller.send_dpad_command(DpadCommand.BACK)
             except Exception:
                 self.logger.exception(
@@ -320,15 +326,6 @@ class DeviceListener:
 
     async def cancel(self):
         self.cancelled = True
-        await self.lounge_controller.disconnect()
-        if self.task:
-            self.task.cancel()
-        if self._end_return_task:
-            self._end_return_task.cancel()
-        if self.lounge_controller.subscribe_task_watchdog:
-            self.lounge_controller.subscribe_task_watchdog.cancel()
-        if self.lounge_controller.subscribe_task:
-            self.lounge_controller.subscribe_task.cancel()
         tasks = [
             task
             for task in (
@@ -336,23 +333,22 @@ class DeviceListener:
                 self._end_return_task,
                 self.lounge_controller.subscribe_task_watchdog,
                 self.lounge_controller.subscribe_task,
+                *self.lounge_controller.event_tasks,
             )
             if task is not None
         ]
+        for task in tasks:
+            task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await asyncio.wait_for(
+                self.lounge_controller.disconnect(), timeout=DISCONNECT_TIMEOUT_SECONDS
+            )
+        except Exception as exc:
+            self.logger.debug("Couldn't disconnect: %s", type(exc).__name__)
 
     async def initialize_web_session(self):
         await self.lounge_controller.change_web_session(self.web_session)
-
-
-async def finish(devices, web_session, tcp_connector):
-    await asyncio.gather(*(device.cancel() for device in devices), return_exceptions=True)
-    await web_session.close()
-    await tcp_connector.close()
-
-
-def handle_signal(signum, frame):
-    raise KeyboardInterrupt()
 
 
 async def main_async(config, debug, http_tracing):
@@ -386,19 +382,27 @@ async def main_async(config, debug, http_tracing):
         await device.initialize_web_session()
         tasks.append(loop.create_task(device.loop()))
         tasks.append(loop.create_task(device.refresh_auth_loop()))
-    signal(SIGTERM, handle_signal)
-    signal(SIGINT, handle_signal)
+    workers = asyncio.gather(*tasks)
+    # asyncio.run handles SIGINT. Repeated SIGTERM must not interrupt cleanup.
     try:
-        await asyncio.gather(*tasks)
-    except KeyboardInterrupt:
+        loop.add_signal_handler(SIGTERM, workers.cancel)
+    except NotImplementedError:  # Windows
+        pass
+    try:
+        await workers
+    except asyncio.CancelledError:
         print("Cancelling tasks and exiting...")
-        await finish(devices, web_session, tcp_connector)
+    finally:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-    finally:
+        await asyncio.gather(*(device.cancel() for device in devices), return_exceptions=True)
         await web_session.close()
         await tcp_connector.close()
+        try:
+            loop.remove_signal_handler(SIGTERM)
+        except NotImplementedError:
+            pass
         print("Exited")
 
 

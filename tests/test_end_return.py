@@ -1,4 +1,5 @@
 import asyncio
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -25,6 +26,7 @@ def listener_for_test():
     listener = DeviceListener.__new__(DeviceListener)
     listener.task = None
     listener._end_return_task = None
+    listener._back_sent = False
     listener._playlist_transition_event = asyncio.Event()
     listener._current_video_id = "video"
     listener.api_helper = SimpleNamespace(get_segments=AsyncMock(return_value=[]))
@@ -41,6 +43,56 @@ def listener_for_test():
 
 
 class EndReturnTests(unittest.IsolatedAsyncioTestCase):
+    async def test_late_position_replaces_old_timer_before_segment_lookup_finishes(self):
+        listener = listener_for_test()
+        await listener.process_playstatus(playback_state(), time.monotonic())
+        original = listener._end_return_task
+        blocked = asyncio.Event()
+
+        async def lookup(_):
+            await blocked.wait()
+            return []
+
+        listener.api_helper.get_segments.side_effect = lookup
+        sent = asyncio.Event()
+
+        async def back(command):
+            sent.set()
+            listener._playlist_transition_event.set()
+
+        listener.lounge_controller.send_dpad_command.side_effect = back
+        await listener(playback_state(current_time=8.157, duration=10.081))
+        await asyncio.wait_for(sent.wait(), timeout=1)
+        self.assertTrue(original.cancelled())
+        self.assertFalse(listener.task.done())
+        blocked.set()
+        await listener.task
+        await listener._end_return_task
+        listener.lounge_controller.send_dpad_command.assert_awaited_once_with(DpadCommand.BACK)
+
+    async def test_duplicate_late_reports_do_not_restart_back_sequence(self):
+        listener = listener_for_test()
+        state = playback_state(current_time=8.5)
+        with patch("iSponsorBlockTV.main.asyncio.wait_for", side_effect=immediate_timeout):
+            await listener.process_playstatus(state, time.monotonic())
+            await listener._end_return_task
+            await listener.process_playstatus(state, time.monotonic())
+            await listener._end_return_task
+        self.assertEqual(listener.lounge_controller.send_dpad_command.await_count, 2)
+
+        await listener(playback_state(state=3, current_time=2))
+        await listener.task
+        self.assertFalse(listener._back_sent)
+
+    async def test_expired_position_cancels_stale_timer_without_sending_back(self):
+        listener = listener_for_test()
+        await listener.process_playstatus(playback_state(), time.monotonic())
+        original = listener._end_return_task
+        await listener.process_playstatus(playback_state(current_time=9.5), time.monotonic() - 1)
+        await asyncio.gather(original, return_exceptions=True)
+        self.assertTrue(original.cancelled())
+        listener.lounge_controller.send_dpad_command.assert_not_awaited()
+
     async def test_playing_video_schedules_return_before_end(self):
         listener = listener_for_test()
         listener._return_to_playlist_before_end = AsyncMock()
